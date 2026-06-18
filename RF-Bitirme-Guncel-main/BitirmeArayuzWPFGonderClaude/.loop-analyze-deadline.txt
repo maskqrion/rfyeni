@@ -1,0 +1,3 @@
+2026-06-11T04:33:18Z
+# Deadline for /loop "analyze the code in this directory and show me a report".
+# When current UTC >= the timestamp above, run the analysis once, then delete this file and stop the loop.

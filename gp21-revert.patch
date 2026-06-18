@@ -1,0 +1,138 @@
+diff --git a/PicoReceiver.ino.PRE-REVERT-gp21-backup.txt b/RF-Bitirme-Guncel-main/PicoReceiver/PicoReceiver.ino
+index 4446f1c..31a6d82 100644
+--- a/PicoReceiver.ino.PRE-REVERT-gp21-backup.txt
++++ b/RF-Bitirme-Guncel-main/PicoReceiver/PicoReceiver.ino
+@@ -5,17 +5,15 @@
+ #include "pico/mutex.h"   // çekirdekler arası mutex
+ 
+ // ─── DHT11 (SICAKLIK / NEM) ───────────────────────────────────────────────────
+-// DHT11 DATA wire must be connected to Raspberry Pi Pico GP21.
+-// GP21 is intentionally selected because it is free in this project.
+-// If the wire is moved later, change only DHT_PIN.
+-#define DHT_PIN              21        // GP21 — DHT11 DATA (bare sensor needs a 4.7k–10k pull-up to 3.3V)
++#define DHT_PIN              22        // GP22 — DHT11 data pin (needs a 4.7k–10k pull-up to 3.3V)
+ #define DHT_TYPE             DHT11      // MUST be DHT11 (not DHT22) for this sensor
+ #define DHT_READ_INTERVAL_MS 2000      // DHT11 updates at ~0.5 Hz; 2000 ms is the safe minimum
++#define DHT_FAIL_LIMIT       3         // consecutive failed reads before showing "T:HATA"
+ #define DHT_TEMP_MIN         (-10.0f)  // plausibility gate — reject physically impossible reads
+ #define DHT_TEMP_MAX         (60.0f)
+ #define DHT_HUM_MIN          (0.0f)
+ #define DHT_HUM_MAX          (100.0f)
+-DHT dht(DHT_PIN, DHT_TYPE);            // single DHT object — uses DHT_PIN (GP21) + DHT_TYPE (DHT11)
++DHT dht(DHT_PIN, DHT_TYPE);
+ unsigned long lastDHTTime = 0;
+ 
+ // ─── MQ-5 (GAZ) — ESTIMATED ppm FROM A CLEAN-AIR BASELINE ──────────────────────
+@@ -141,8 +139,8 @@ unsigned long textFramesAccepted  = 0;        // completed 0x01 text messages
+ unsigned long duplicateTextDropped = 0;       // exact retransmits dropped (cmd+seq+ctr) (Core0)
+ volatile unsigned long displayedMessages = 0; // messages pushed to the scroller     (Core1)
+ volatile unsigned long nextionWriteCount = 0; // nextionEnd() calls (Core1 writes, Core0 reads)
+-volatile float sharedDhtRawT = NAN;           // last RAW DHT temp (NaN = failed read)   (Core1->Core0)
+-volatile float sharedDhtRawH = NAN;           // last RAW DHT humidity (NaN = failed read)(Core1->Core0)
++volatile int  sharedDhtTempI = -1000;         // last DHT temp as int (-1000 = NaN)  (Core1->Core0)
++volatile int  sharedDhtHumI  = -1000;         // last DHT humidity as int (-1000=NaN)(Core1->Core0)
+ 
+ // ─── GAS ALARM / NON-BLOCKING SIREN STATE ───
+ bool gasAlarmActive = false;
+@@ -176,8 +174,8 @@ volatile int sharedMq5State    = GAS_SAFE;
+ 
+ // DHT sağlığı: Core1 üretir, Core0 (0x09 self-test + diagnostics) okur
+ volatile bool sharedDhtOk = false;
+-volatile float sharedDhtLastValidT = NAN; // last VALIDATED temp     (NaN = none yet)
+-volatile float sharedDhtLastValidH = NAN; // last VALIDATED humidity (NaN = none yet)
++volatile int  sharedDhtLastValidTI = -1000; // last VALIDATED temp (int, -1000 = none yet)
++volatile int  sharedDhtLastValidHI = -1000; // last VALIDATED humidity (int, -1000 = none yet)
+ volatile unsigned long sharedDhtFailCount = 0; // total failed/implausible DHT reads
+ 
+ // Core0 -> Core1 metin teslimi (çok-byte => mutex korumalı)
+@@ -551,22 +549,14 @@ void loop() {
+     Serial.print(" alarm=");          Serial.print(gasAlarmActive ? 1 : 0);
+     Serial.print(" warn/alarmPpm=");  Serial.print(MQ5_WARN_PPM);
+     Serial.print("/");                Serial.println(MQ5_ALARM_PPM);
+-    // Line 3 — DHT11 (raw read published by Core1; the same data drives compact T:/H: on t6).
+-    // Success:  [DHT] pin=GP21 ok=1 T=23.5 H=45.0 fail=0 lastValid=1 lastT=23.5 lastH=45.0
+-    // Failure:  [DHT] pin=GP21 ok=0 T=nan H=nan fail=8 lastValid=0 CHECK_GP21_WIRING_PULLUP_DHT11
+-    bool dhtLastValid = !isnan(sharedDhtLastValidT);
+-    Serial.print("[DHT] pin=GP");     Serial.print(DHT_PIN);
++    // Line 3 — DHT11
++    Serial.print("[DHT] pin=");       Serial.print(DHT_PIN);
+     Serial.print(" ok=");             Serial.print(sharedDhtOk ? 1 : 0);
+-    Serial.print(" T=");              Serial.print(sharedDhtRawT, 1);   // prints "nan" on a failed read
+-    Serial.print(" H=");              Serial.print(sharedDhtRawH, 1);   // prints "nan" on a failed read
+-    Serial.print(" fail=");           Serial.print(sharedDhtFailCount);
+-    Serial.print(" lastValid=");      Serial.print(dhtLastValid ? 1 : 0);
+-    if (dhtLastValid) {
+-      Serial.print(" lastT=");        Serial.print(sharedDhtLastValidT, 1);
+-      Serial.print(" lastH=");        Serial.print(sharedDhtLastValidH, 1);
+-    }
+-    if (!sharedDhtOk) Serial.print(" CHECK_GP21_WIRING_PULLUP_DHT11");
+-    Serial.println();
++    Serial.print(" rawT=");           Serial.print(sharedDhtTempI);       // -1000 = NaN
++    Serial.print(" rawH=");           Serial.print(sharedDhtHumI);        // -1000 = NaN
++    Serial.print(" lastT=");          Serial.print(sharedDhtLastValidTI); // -1000 = none yet
++    Serial.print(" lastH=");          Serial.print(sharedDhtLastValidHI);
++    Serial.print(" fails=");          Serial.println(sharedDhtFailCount);
+   }
+ #endif
+ 
+@@ -804,40 +794,36 @@ void loop1() {
+     bool hValid = !isnan(h) && h >= DHT_HUM_MIN  && h <= DHT_HUM_MAX;
+     bool valid  = tValid && hValid;
+ 
+-    // Publish the RAW latest read for the Core0 [DHT] diagnostic line (NaN = failed read;
+-    // may be an out-of-range number when the sensor misbehaves — both are useful to see).
+-    sharedDhtRawT = t;
+-    sharedDhtRawH = h;
+-    sharedDhtOk   = valid;
++    // Publish raw-latest for the Core0 [DHT] diagnostic line (-1000 = NaN/implausible).
++    sharedDhtTempI = tValid ? (int)t : -1000;
++    sharedDhtHumI  = hValid ? (int)h : -1000;
++    sharedDhtOk    = valid;
+ 
+     static float lastT = NAN, lastH = NAN;   // last validated values (Core1-local, for display)
+     static bool  haveValid = false;
+     static unsigned long dhtFails = 0;
++    static int   failStreak = 0;
+ 
+-    char tBuf[10], content[24], line[24];
++    char tBuf[10], line[24];
+     if (valid) {
+-      // ── Fresh, validated LIVE reading -> "T:23.5C H:045%" (no star = live). ──
+-      lastT = t; lastH = h; haveValid = true;
+-      sharedDhtLastValidT = t;
+-      sharedDhtLastValidH = h;
+-      dtostrf(t, 0, 1, tBuf);                                  // "23.5" (no leading pad)
+-      snprintf(content, sizeof(content), "T:%sC H:%03d%%", tBuf, (int)(h + 0.5f));
++      lastT = t; lastH = h; haveValid = true; failStreak = 0;
++      sharedDhtLastValidTI = (int)t;
++      sharedDhtLastValidHI = (int)h;
++      dtostrf(t, 0, 1, tBuf);                                 // "23.5" (no leading pad)
++      // Compact fixed-width ASCII -> "T:23.5C H:045%". Trailing spaces erase longer old text.
++      snprintf(line, sizeof(line), "T:%sC H:%03d%%   ", tBuf, (int)(h + 0.5f));
++      nxSetText(NX_TEMP, line);
+     } else {
+       dhtFails++; sharedDhtFailCount = dhtFails;
+-      if (haveValid) {
+-        // ── Invalid NOW but a last-valid value exists -> show it with a '*' = OLD/STALE. ──
+-        // Honest: a stale value is never displayed as if it were live (the '*' marks it old).
+-        dtostrf(lastT, 0, 1, tBuf);
+-        snprintf(content, sizeof(content), "T:%sC* H:%03d%%*", tBuf, (int)(lastH + 0.5f));
+-      } else {
+-        // ── No valid reading has EVER been received -> compact error (fits the screen). ──
+-        snprintf(content, sizeof(content), "T:HATA H:HATA");
++      failStreak++;
++      // Don't flicker to error on a single transient miss: keep the last good value on
++      // screen for a few cycles. Show the honest compact "T:HATA" only after a sustained
++      // fault (DHT_FAIL_LIMIT in a row) or when no valid reading has EVER been obtained.
++      if (!haveValid || failStreak >= DHT_FAIL_LIMIT) {
++        nxSetText(NX_TEMP, "T:HATA          ");
+       }
++      // else: leave the previous t6 text untouched (it still holds the last valid reading).
+     }
+-    // Left-justify into a fixed 18-char field: trailing spaces wipe any longer previous text
+-    // (e.g. a starred string) so no residue is left on t6. nxSetText() appends 0xFF 0xFF 0xFF.
+-    snprintf(line, sizeof(line), "%-18s", content);
+-    nxSetText(NX_TEMP, line);
+   }
+ 
+   // ─── 4) GAS (ESTIMATED ppm) + SIGNAL STATS (from Core0) -> t5 / t1 ───
